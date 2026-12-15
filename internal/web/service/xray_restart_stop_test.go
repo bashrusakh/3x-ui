@@ -13,14 +13,8 @@ import (
 // serving a stale one; the nodes table must never claim a false apply failure.
 func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 	_, previous := setupDepletionCoreFixture(t, "restart-stop@test")
-	xrayState.mu.RLock()
-	previousHeldBack, previousRuntime := xrayState.heldBack, xrayState.heldBackRuntime
-	xrayState.mu.RUnlock()
-	t.Cleanup(func() {
-		xrayState.mu.Lock()
-		xrayState.heldBack, xrayState.heldBackRuntime = previousHeldBack, previousRuntime
-		xrayState.mu.Unlock()
-	})
+	previousHeldBack := xrayState.snapshotHeldBack()
+	t.Cleanup(func() { xrayState.restoreHeldBack(previousHeldBack) })
 
 	// A log change has no reload API, so applying it must take the full restart path.
 	settings := SettingService{}
@@ -48,7 +42,7 @@ func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 	svc := &XrayService{stopCore: func(*xray.Process) error { return stopErr }}
 
 	t.Run("restart applying config holds the previous config back", func(t *testing.T) {
-		xrayState.holdBack("")
+		xrayState.setMismatchCause("")
 		if err := svc.RestartXrayFrom(false, XrayOriginConfigChange); !errors.Is(err, stopErr) {
 			t.Fatalf("RestartXrayFrom = %v, want the stop failure", err)
 		}
@@ -67,7 +61,7 @@ func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 		xrayState.mu.Lock()
 		xrayState.stopUnconfirmed = nil
 		xrayState.mu.Unlock()
-		xrayState.holdBack("")
+		xrayState.setMismatchCause("")
 		err := svc.restartXrayFromLocked(false, XrayOriginClientDepletion, "", true, 0, previous.GetConfig())
 		if !errors.Is(err, stopErr) {
 			t.Fatalf("restartXrayFromLocked = %v, want the stop failure", err)
@@ -81,7 +75,7 @@ func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 	})
 
 	t.Run("failed manual stop keeps the config status clean", func(t *testing.T) {
-		xrayState.holdBack("")
+		xrayState.setMismatchCause("")
 		if err := svc.StopXray(); !errors.Is(err, stopErr) {
 			t.Fatalf("StopXray = %v, want the stop failure", err)
 		}
