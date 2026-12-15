@@ -13,8 +13,14 @@ import (
 // serving a stale one; the nodes table must never claim a false apply failure.
 func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 	_, previous := setupDepletionCoreFixture(t, "restart-stop@test")
-	previousHeldBack := xrayState.heldBackReason()
-	t.Cleanup(func() { xrayState.holdBack(previousHeldBack) })
+	xrayState.mu.RLock()
+	previousHeldBack, previousRuntime := xrayState.heldBack, xrayState.heldBackRuntime
+	xrayState.mu.RUnlock()
+	t.Cleanup(func() {
+		xrayState.mu.Lock()
+		xrayState.heldBack, xrayState.heldBackRuntime = previousHeldBack, previousRuntime
+		xrayState.mu.Unlock()
+	})
 
 	// A log change has no reload API, so applying it must take the full restart path.
 	settings := SettingService{}
@@ -56,6 +62,11 @@ func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 	})
 
 	t.Run("unchanged-config restart failure does not claim apply failed", func(t *testing.T) {
+		// The prior subtest left an unreaped stop behind; clear that bookkeeping
+		// so this subtest measures the unchanged-config restart on a clean core.
+		xrayState.mu.Lock()
+		xrayState.stopUnconfirmed = nil
+		xrayState.mu.Unlock()
 		xrayState.holdBack("")
 		err := svc.restartXrayFromLocked(false, XrayOriginClientDepletion, "", true, 0, previous.GetConfig())
 		if !errors.Is(err, stopErr) {
