@@ -2834,6 +2834,10 @@ func (s *XrayService) recordHotApplyResult(process *xray.Process, newCfg *xray.C
 	if applyErr != nil {
 		s.SetToNeedReconcile()
 		active := process.GetConfig().Equals(newCfg)
+		if active {
+			// An active desired snapshot refutes any prior mismatch report.
+			xrayState.clearMismatchCause()
+		}
 		switch {
 		case failure != nil && failure.step == "reconcile_tuic" && active:
 			// The snapshot already advanced, so the failed relay step is a runtime degradation.

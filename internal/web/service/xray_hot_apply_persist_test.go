@@ -354,6 +354,38 @@ func TestRecordHotApplyResultHeldBackReports(t *testing.T) {
 		}
 	})
 
+	// An active snapshot refutes a prior mismatch clause whatever step failed.
+	t.Run("active_snapshot_refutes_prior_mismatch_on_relay_failure", func(t *testing.T) {
+		resetCauses()
+		xrayState.setMismatchCause("config refused: address already in use")
+		relayErr := errors.New("relay staging failed")
+		svc.recordHotApplyResult(newProcess(t, desired), desired, &hotApplyFailure{step: "reconcile_tuic", err: relayErr}, hotFailed, relayErr)
+		const want = "Xray config applied, but a TUIC relay is not ready"
+		if reason := (&XrayService{}).GetHeldBackConfig(); reason != want {
+			t.Fatalf("held-back reason = %q, want only the runtime TUIC report %q", reason, want)
+		}
+	})
+
+	t.Run("active_snapshot_refutes_prior_mismatch_on_repair_failure", func(t *testing.T) {
+		resetCauses()
+		xrayState.setMismatchCause("config refused: address already in use")
+		repairErr := errors.New("invalid Xray API port: 0")
+		svc.recordHotApplyResult(newProcess(t, desired), desired, &hotApplyFailure{step: "repair_tuic_relays", err: repairErr}, hotFailed, repairErr)
+		if reason := (&XrayService{}).GetHeldBackConfig(); reason != xrayTuicRepairFailureReason {
+			t.Fatalf("held-back reason = %q, want only the TUIC repair cause %q", reason, xrayTuicRepairFailureReason)
+		}
+	})
+
+	t.Run("active_snapshot_refutes_prior_mismatch_on_other_step_failure", func(t *testing.T) {
+		resetCauses()
+		xrayState.setMismatchCause("config refused: address already in use")
+		applyErr := errors.New("apply exploded")
+		svc.recordHotApplyResult(newProcess(t, desired), desired, &hotApplyFailure{step: "prepare_outbound", err: applyErr}, hotFailed, applyErr)
+		if reason := (&XrayService{}).GetHeldBackConfig(); reason != "" {
+			t.Fatalf("held-back reason = %q, want empty: an active snapshot refutes the mismatch cause", reason)
+		}
+	})
+
 	t.Run("confirmed_apply_clears_report", func(t *testing.T) {
 		xrayState.setMismatchCause("config refused: address already in use")
 		svc.recordHotApplyResult(newProcess(t, desired), desired, new(hotApplyFailure), hotApplied, nil)
