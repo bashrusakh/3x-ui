@@ -561,8 +561,8 @@ func (s *XrayService) GetXrayErr() error {
 	return err
 }
 
-// GetHeldBackConfig returns why the running core still serves its previous
-// config, or "" when the pending config was applied.
+// GetHeldBackConfig returns the composed held-back diagnostic causes —
+// desired-config mismatch and/or runtime degradations — or "" when none.
 func (s *XrayService) GetHeldBackConfig() string {
 	return xrayState.heldBackReason()
 }
@@ -2520,9 +2520,11 @@ func (s *XrayService) restartXrayFromLockedWithStopSeq(isForce bool, origin, tri
 		invalidateTuicRelayReadiness(xrayConfig)
 		exited, stopErr := s.stopAndCheckCoreExit(process)
 		if !exited {
-			// Only a stale desired config is held back: an unchanged-config restart
-			// failure is a stop failure, not an apply failure.
-			if !configUnchanged {
+			// A stale desired config stays held back on stop failure; an unchanged
+			// config is exactly what runs, so its stop failure drops the mismatch.
+			if configUnchanged {
+				xrayState.clearMismatchCause()
+			} else {
 				xrayState.setMismatchCause(fmt.Sprintf("config apply failed: %v", stopErr))
 			}
 			event.StopResult = "failed"
@@ -2838,13 +2840,20 @@ func (s *XrayService) recordHotApplyResult(process *xray.Process, newCfg *xray.C
 			// An active desired snapshot refutes any prior mismatch report.
 			xrayState.clearMismatchCause()
 		}
+		// A deferred or rolled-back relay update keeps the previous relay
+		// serving; only a snapshot relay still unavailable is a TUIC cause.
+		relayUnavailable := failure != nil && failure.step == "reconcile_tuic" &&
+			len(unavailableTuicRepairs(process.GetConfig())) > 0
 		switch {
 		case failure != nil && failure.step == "reconcile_tuic" && active:
-			// The snapshot already advanced, so the failed relay step is a runtime degradation.
-			xrayState.setTuicCause("Xray config applied, but a TUIC relay is not ready")
+			if relayUnavailable {
+				xrayState.setTuicCause("Xray config applied, but a TUIC relay is not ready")
+			}
 		case failure != nil && failure.step == "reconcile_tuic":
 			xrayState.setMismatchCause(fmt.Sprintf("config apply failed: %v", applyErr))
-			xrayState.setTuicCause(xrayTuicRepairFailureReason)
+			if relayUnavailable {
+				xrayState.setTuicCause(xrayTuicRepairFailureReason)
+			}
 		case failure != nil && failure.step == "repair_tuic_relays":
 			if !active {
 				xrayState.setMismatchCause(fmt.Sprintf("config apply failed: %v", applyErr))

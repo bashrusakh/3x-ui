@@ -61,7 +61,12 @@ func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 		xrayState.mu.Lock()
 		xrayState.stopUnconfirmed = nil
 		xrayState.mu.Unlock()
-		xrayState.setMismatchCause("")
+		// The running snapshot is the desired config, so a seeded mismatch is
+		// refuted even by a failed stop; an unrelated TUIC cause survives.
+		xrayState.setMismatchCause("config refused: address already in use")
+		const tuicCause = "Xray started, but a TUIC relay is not ready"
+		xrayState.setTuicCause(tuicCause)
+		t.Cleanup(func() { xrayState.setTuicCause("") })
 		err := svc.restartXrayFromLocked(false, XrayOriginClientDepletion, "", true, 0, previous.GetConfig())
 		if !errors.Is(err, stopErr) {
 			t.Fatalf("restartXrayFromLocked = %v, want the stop failure", err)
@@ -69,8 +74,8 @@ func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 		if XrayProcess() != previous || !previous.IsRunning() {
 			t.Fatal("the failed restart must leave the previous core serving")
 		}
-		if got := (&XrayService{}).GetHeldBackConfig(); got != "" {
-			t.Fatalf("held-back reason = %q after a failed unchanged-config restart: the core serves the current config, so nothing is held back", got)
+		if got := (&XrayService{}).GetHeldBackConfig(); got != tuicCause {
+			t.Fatalf("held-back reason = %q after a failed unchanged-config restart, want only the TUIC cause %q", got, tuicCause)
 		}
 	})
 

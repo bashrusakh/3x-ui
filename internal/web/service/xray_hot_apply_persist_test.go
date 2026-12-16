@@ -304,11 +304,36 @@ func TestRecordHotApplyResultHeldBackReports(t *testing.T) {
 		t.Helper()
 		return xray.NewTestProcess(cfg, filepath.Join(t.TempDir(), "config.json"))
 	}
+	relayCfg := func(router string) *xray.Config {
+		return &xray.Config{
+			RouterConfig: json_util.RawMessage(router),
+			InboundConfigs: []xray.InboundConfig{{
+				Tag: "tuic-record", Listen: json_util.RawMessage(`"127.0.0.1"`), Port: 64001,
+				Protocol: "socks", TuicRelay: true,
+				Settings: json_util.RawMessage(`{"auth":"password","udp":true,"accounts":[{"user":"old@test","pass":"secret"}]}`),
+			}},
+		}
+	}
+	markRelayReady := func(t *testing.T, cfg *xray.Config) {
+		t.Helper()
+		relay := &cfg.InboundConfigs[0]
+		gate := tuic.ManagedRelayGate(relay.Port)
+		update, err := gate.BeginUpdate(context.Background())
+		if err != nil {
+			t.Fatalf("begin TUIC relay update: %v", err)
+		}
+		finishTuicRelayUpdate(update, relay)
+		t.Cleanup(func() { gate.Invalidate(relay.TuicInboundID) })
+	}
 
 	t.Run("snapshot_updated_then_relay_step_fails_reports_runtime", func(t *testing.T) {
 		resetCauses()
+		active := relayCfg(`{"rules":[]}`)
+		gate := tuic.ManagedRelayGate(active.InboundConfigs[0].Port)
+		gate.Invalidate(active.InboundConfigs[0].TuicInboundID)
+		t.Cleanup(func() { gate.Invalidate(active.InboundConfigs[0].TuicInboundID) })
 		relayErr := errors.New("relay staging failed")
-		svc.recordHotApplyResult(newProcess(t, desired), desired, &hotApplyFailure{step: "reconcile_tuic", err: relayErr}, hotFailed, relayErr)
+		svc.recordHotApplyResult(newProcess(t, active), active, &hotApplyFailure{step: "reconcile_tuic", err: relayErr}, hotFailed, relayErr)
 		const want = "Xray config applied, but a TUIC relay is not ready"
 		if reason := (&XrayService{}).GetHeldBackConfig(); reason != want {
 			t.Fatalf("held-back reason = %q, want runtime report %q", reason, want)
@@ -321,12 +346,28 @@ func TestRecordHotApplyResultHeldBackReports(t *testing.T) {
 		}
 	})
 
-	// A failed relay replacement keeps its previous config in the effective
-	// snapshot, so the apply must not claim the desired config was applied.
-	t.Run("relay_step_failure_with_inactive_snapshot_reports_apply_failed", func(t *testing.T) {
+	// A deferred relay update keeps its previous relay serving and ready, so
+	// only the mismatch is reported; no TUIC unreadiness is claimed.
+	t.Run("relay_step_failure_with_ready_previous_reports_apply_failed_only", func(t *testing.T) {
 		resetCauses()
+		snapshot := relayCfg(`{"rules":[{"type":"field","outboundTag":"direct"}]}`)
+		markRelayReady(t, snapshot)
 		relayErr := errors.New("relay staging failed")
-		svc.recordHotApplyResult(newProcess(t, stale), desired, &hotApplyFailure{step: "reconcile_tuic", err: relayErr}, hotFailed, relayErr)
+		svc.recordHotApplyResult(newProcess(t, snapshot), relayCfg(`{"rules":[]}`), &hotApplyFailure{step: "reconcile_tuic", err: relayErr}, hotFailed, relayErr)
+		const want = "config apply failed: relay staging failed"
+		if reason := (&XrayService{}).GetHeldBackConfig(); reason != want {
+			t.Fatalf("held-back reason = %q, want only the apply failure %q", reason, want)
+		}
+	})
+
+	t.Run("relay_step_failure_with_unavailable_snapshot_reports_apply_failed_plus_tuic", func(t *testing.T) {
+		resetCauses()
+		snapshot := relayCfg(`{"rules":[{"type":"field","outboundTag":"direct"}]}`)
+		gate := tuic.ManagedRelayGate(snapshot.InboundConfigs[0].Port)
+		gate.Invalidate(snapshot.InboundConfigs[0].TuicInboundID)
+		t.Cleanup(func() { gate.Invalidate(snapshot.InboundConfigs[0].TuicInboundID) })
+		relayErr := errors.New("relay staging failed")
+		svc.recordHotApplyResult(newProcess(t, snapshot), relayCfg(`{"rules":[]}`), &hotApplyFailure{step: "reconcile_tuic", err: relayErr}, hotFailed, relayErr)
 		want := "config apply failed: relay staging failed; " + xrayTuicRepairFailureReason
 		if reason := (&XrayService{}).GetHeldBackConfig(); reason != want {
 			t.Fatalf("held-back reason = %q, want apply failure plus neutral TUIC cause %q", reason, want)
@@ -357,9 +398,13 @@ func TestRecordHotApplyResultHeldBackReports(t *testing.T) {
 	// An active snapshot refutes a prior mismatch clause whatever step failed.
 	t.Run("active_snapshot_refutes_prior_mismatch_on_relay_failure", func(t *testing.T) {
 		resetCauses()
+		active := relayCfg(`{"rules":[]}`)
+		gate := tuic.ManagedRelayGate(active.InboundConfigs[0].Port)
+		gate.Invalidate(active.InboundConfigs[0].TuicInboundID)
+		t.Cleanup(func() { gate.Invalidate(active.InboundConfigs[0].TuicInboundID) })
 		xrayState.setMismatchCause("config refused: address already in use")
 		relayErr := errors.New("relay staging failed")
-		svc.recordHotApplyResult(newProcess(t, desired), desired, &hotApplyFailure{step: "reconcile_tuic", err: relayErr}, hotFailed, relayErr)
+		svc.recordHotApplyResult(newProcess(t, active), active, &hotApplyFailure{step: "reconcile_tuic", err: relayErr}, hotFailed, relayErr)
 		const want = "Xray config applied, but a TUIC relay is not ready"
 		if reason := (&XrayService{}).GetHeldBackConfig(); reason != want {
 			t.Fatalf("held-back reason = %q, want only the runtime TUIC report %q", reason, want)
