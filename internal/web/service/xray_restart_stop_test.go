@@ -179,16 +179,28 @@ func TestFailedRestartStatusReportsHeldBackCause(t *testing.T) {
 		t.Fatalf("persisted node xray_error = %q, want %q", row.XrayError, want)
 	}
 
-	// A failed plain stop has no held-back cause: the core serves the current
-	// config, so the existing stop branch is preserved.
+	// A failed plain stop has no held-back cause, but the published core is
+	// still running: its physical state decides Running, not the diagnostic.
 	xrayState.setMismatchCause("")
 	if err := svc.StopXray(); !errors.Is(err, stopErr) {
 		t.Fatalf("StopXray = %v, want the stop failure", err)
 	}
-	status = statusSvc.GetStatus(nil)
-	if status.Xray.State != Stop || status.Xray.ErrorMsg != "" {
-		t.Fatalf("manual stop failure status = %q/%q, want stop with no report", status.Xray.State, status.Xray.ErrorMsg)
+	if !xrayState.hasUnreapedStop() {
+		t.Fatal("manual stop failure did not mark the still-running core unconfirmed")
 	}
+	status = statusSvc.GetStatus(nil)
+	if status.Xray.State != Running || status.Xray.ErrorMsg != "" {
+		t.Fatalf("manual stop failure status = %q/%q, want running with no report", status.Xray.State, status.Xray.ErrorMsg)
+	}
+
+	// A runtime cause rides along with Running instead of replacing it.
+	const tuicOnly = "Xray started, but a TUIC relay is not ready"
+	xrayState.setTuicCause(tuicOnly)
+	status = statusSvc.GetStatus(nil)
+	if status.Xray.State != Running || status.Xray.ErrorMsg != tuicOnly {
+		t.Fatalf("stop-unconfirmed TUIC status = %q/%q, want running with %q", status.Xray.State, status.Xray.ErrorMsg, tuicOnly)
+	}
+	xrayState.setTuicCause("")
 
 	// A truly stopped core keeps the stop branch and its result.
 	if exited, err := (&XrayService{}).stopAndCheckCoreExit(previous); !exited || err != nil {
