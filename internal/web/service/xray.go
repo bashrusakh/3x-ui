@@ -2841,18 +2841,22 @@ func (s *XrayService) recordHotApplyResult(process *xray.Process, newCfg *xray.C
 			xrayState.clearMismatchCause()
 		}
 		// A deferred or rolled-back relay update keeps the previous relay
-		// serving; only a snapshot relay still unavailable is a TUIC cause.
+		// serving; a ready snapshot also clears any prior TUIC cause.
 		relayUnavailable := failure != nil && failure.step == "reconcile_tuic" &&
 			len(unavailableTuicRepairs(process.GetConfig())) > 0
 		switch {
 		case failure != nil && failure.step == "reconcile_tuic" && active:
 			if relayUnavailable {
 				xrayState.setTuicCause("Xray config applied, but a TUIC relay is not ready")
+			} else {
+				xrayState.clearTuicCause()
 			}
 		case failure != nil && failure.step == "reconcile_tuic":
 			xrayState.setMismatchCause(fmt.Sprintf("config apply failed: %v", applyErr))
 			if relayUnavailable {
 				xrayState.setTuicCause(xrayTuicRepairFailureReason)
+			} else {
+				xrayState.clearTuicCause()
 			}
 		case failure != nil && failure.step == "repair_tuic_relays":
 			if !active {

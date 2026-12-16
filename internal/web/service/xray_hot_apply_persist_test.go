@@ -350,6 +350,7 @@ func TestRecordHotApplyResultHeldBackReports(t *testing.T) {
 	// only the mismatch is reported; no TUIC unreadiness is claimed.
 	t.Run("relay_step_failure_with_ready_previous_reports_apply_failed_only", func(t *testing.T) {
 		resetCauses()
+		xrayState.setTuicCause("Xray config applied, but a TUIC relay is not ready")
 		snapshot := relayCfg(`{"rules":[{"type":"field","outboundTag":"direct"}]}`)
 		markRelayReady(t, snapshot)
 		relayErr := errors.New("relay staging failed")
@@ -362,6 +363,7 @@ func TestRecordHotApplyResultHeldBackReports(t *testing.T) {
 
 	t.Run("relay_step_failure_with_unavailable_snapshot_reports_apply_failed_plus_tuic", func(t *testing.T) {
 		resetCauses()
+		xrayState.setTuicCause("Xray started, but a TUIC relay is not ready")
 		snapshot := relayCfg(`{"rules":[{"type":"field","outboundTag":"direct"}]}`)
 		gate := tuic.ManagedRelayGate(snapshot.InboundConfigs[0].Port)
 		gate.Invalidate(snapshot.InboundConfigs[0].TuicInboundID)
@@ -428,6 +430,20 @@ func TestRecordHotApplyResultHeldBackReports(t *testing.T) {
 		svc.recordHotApplyResult(newProcess(t, desired), desired, &hotApplyFailure{step: "prepare_outbound", err: applyErr}, hotFailed, applyErr)
 		if reason := (&XrayService{}).GetHeldBackConfig(); reason != "" {
 			t.Fatalf("held-back reason = %q, want empty: an active snapshot refutes the mismatch cause", reason)
+		}
+	})
+
+	// A ready snapshot also refutes a previously recorded TUIC cause.
+	t.Run("active_ready_snapshot_refutes_prior_tuic_cause_on_relay_failure", func(t *testing.T) {
+		resetCauses()
+		active := relayCfg(`{"rules":[]}`)
+		markRelayReady(t, active)
+		xrayState.setTuicCause("Xray config applied, but a TUIC relay is not ready")
+		xrayState.setMismatchCause("config refused: address already in use")
+		relayErr := errors.New("relay staging failed")
+		svc.recordHotApplyResult(newProcess(t, active), active, &hotApplyFailure{step: "reconcile_tuic", err: relayErr}, hotFailed, relayErr)
+		if reason := (&XrayService{}).GetHeldBackConfig(); reason != "" {
+			t.Fatalf("held-back reason = %q, want empty: ready relays and an active snapshot refute both causes", reason)
 		}
 	})
 
