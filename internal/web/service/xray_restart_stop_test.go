@@ -3,8 +3,12 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"runtime"
 	"testing"
+	"time"
 
+	"github.com/mhsanaei/3x-ui/v3/internal/database"
+	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
@@ -88,4 +92,111 @@ func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 			t.Fatalf("held-back reason = %q after a plain stop request: the core serves the current config", got)
 		}
 	})
+}
+
+// A failed full restart leaves the old core serving; the status contract must
+// still carry its held-back cause to the persisted node row.
+func TestFailedRestartStatusReportsHeldBackCause(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake core is a shell script")
+	}
+	_, previous := setupDepletionCoreFixture(t, "status-held-back@test")
+	previousHeldBack := xrayState.snapshotHeldBack()
+	t.Cleanup(func() { xrayState.restoreHeldBack(previousHeldBack) })
+
+	settings := SettingService{}
+	template, err := settings.GetXrayConfigTemplate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg xray.Config
+	if err := json.Unmarshal([]byte(template), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.LogConfig = json_util.RawMessage(`{"loglevel":"debug","access":"status-held-back"}`)
+	if err := settings.saveSetting("xrayTemplateConfig", string(mustJSON(t, cfg))); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := (&XrayService{}).GetXrayConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if previous.GetConfig().Equals(fresh) {
+		t.Fatal("setup: the template log change did not change the generated config")
+	}
+
+	// A settled IP cache keeps GetStatus from starting a background resolver.
+	statusSvc := &ServerService{
+		cachedIPv4: "192.0.2.1", cachedIPv6: "N/A",
+		nextIPv4Lookup: time.Now().Add(time.Hour), nextIPv6Lookup: time.Now().Add(time.Hour),
+	}
+
+	status := statusSvc.GetStatus(nil)
+	if status.Xray.State != Running || status.Xray.ErrorMsg != "" {
+		t.Fatalf("normally running status = %q/%q, want running with no report", status.Xray.State, status.Xray.ErrorMsg)
+	}
+
+	stopErr := errors.New("stop timed out")
+	svc := &XrayService{stopCore: func(*xray.Process) error { return stopErr }}
+	if err := svc.RestartXrayFrom(false, XrayOriginConfigChange); !errors.Is(err, stopErr) {
+		t.Fatalf("RestartXrayFrom = %v, want the stop failure", err)
+	}
+	if XrayProcess() != previous || !previous.IsRunning() || !xrayState.hasUnreapedStop() {
+		t.Fatal("the failed restart must leave the previous core serving as an unreaped stop")
+	}
+
+	const want = "config apply failed: stop timed out"
+	status = statusSvc.GetStatus(nil)
+	if status.Xray.State != Running {
+		t.Fatalf("status after the failed restart = %q, want %q: the old core still serves", status.Xray.State, Running)
+	}
+	if status.Xray.ErrorMsg != want {
+		t.Fatalf("status report after the failed restart = %q, want %q", status.Xray.ErrorMsg, want)
+	}
+
+	// The heartbeat carries that status into the master's persisted node row.
+	db := database.GetDB()
+	node := &model.Node{Name: "peer", Enable: true, Status: "online", Guid: "peer-guid"}
+	if err := db.Create(node).Error; err != nil {
+		t.Fatal(err)
+	}
+	sampled, err := (&NodeService{}).GetById(node.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := (&NodeService{}).UpdateHeartbeatForEnrollment(t.Context(), sampled, HeartbeatPatch{
+		Status: "online", Guid: sampled.Guid, LastHeartbeat: time.Now().Unix(),
+		XrayState: string(status.Xray.State), XrayError: status.Xray.ErrorMsg,
+	})
+	if err != nil || !updated {
+		t.Fatalf("heartbeat enrollment: updated=%t err=%v", updated, err)
+	}
+	var row model.Node
+	if err := db.Take(&row, node.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.XrayError != want {
+		t.Fatalf("persisted node xray_error = %q, want %q", row.XrayError, want)
+	}
+
+	// A failed plain stop has no held-back cause: the core serves the current
+	// config, so the existing stop branch is preserved.
+	xrayState.setMismatchCause("")
+	if err := svc.StopXray(); !errors.Is(err, stopErr) {
+		t.Fatalf("StopXray = %v, want the stop failure", err)
+	}
+	status = statusSvc.GetStatus(nil)
+	if status.Xray.State != Stop || status.Xray.ErrorMsg != "" {
+		t.Fatalf("manual stop failure status = %q/%q, want stop with no report", status.Xray.State, status.Xray.ErrorMsg)
+	}
+
+	// A truly stopped core keeps the stop branch and its result.
+	if exited, err := (&XrayService{}).stopAndCheckCoreExit(previous); !exited || err != nil {
+		t.Fatalf("stop core: exited=%t err=%v", exited, err)
+	}
+	xrayState.storeResult(previous, "core exited during the status test")
+	status = statusSvc.GetStatus(nil)
+	if status.Xray.State != Stop || status.Xray.ErrorMsg != "core exited during the status test" {
+		t.Fatalf("stopped core status = %q/%q, want stop with its result", status.Xray.State, status.Xray.ErrorMsg)
+	}
 }

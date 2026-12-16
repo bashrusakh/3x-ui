@@ -802,11 +802,17 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 	status.PublicIP.IPv4, status.PublicIP.IPv6 = s.publicIPs()
 
 	// Xray status
+	heldBack := s.xrayService.GetHeldBackConfig()
 	if s.xrayService.IsXrayRunning() {
 		status.Xray.State = Running
 		// A running core with held-back causes is a fault the operator only
 		// ever sees here and in the node list.
-		status.Xray.ErrorMsg = s.xrayService.GetHeldBackConfig()
+		status.Xray.ErrorMsg = heldBack
+	} else if process := currentXrayProcess(); process != nil && process.IsRunning() && heldBack != "" {
+		// An unreaped stop leaves the old core serving, so its held-back
+		// report must reach the node list instead of reading as stopped.
+		status.Xray.State = Running
+		status.Xray.ErrorMsg = heldBack
 	} else {
 		err := s.xrayService.GetXrayErr()
 		if err != nil {
