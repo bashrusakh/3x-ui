@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,9 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
+
+// unconfirmedStopText is what an unconfirmed stop must report: no config claim.
+const unconfirmedStopText = "Xray process has not exited after the stop request"
 
 // A failed full restart holds the config back exactly when the old core keeps
 // serving a stale one; the nodes table must never claim a false apply failure.
@@ -53,7 +57,7 @@ func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 		if XrayProcess() != previous || !previous.IsRunning() {
 			t.Fatal("the failed restart must leave the previous core serving")
 		}
-		const want = "config apply failed: stop timed out"
+		const want = "config apply failed: stop timed out; " + unconfirmedStopText
 		if got := (&XrayService{}).GetHeldBackConfig(); got != want {
 			t.Fatalf("held-back reason = %q, want %q: a core left serving the old config must not look up to date", got, want)
 		}
@@ -64,13 +68,11 @@ func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 		// so this subtest measures the unchanged-config restart on a clean core.
 		xrayState.mu.Lock()
 		xrayState.stopUnconfirmed = nil
+		xrayState.causes.unreaped = ""
 		xrayState.mu.Unlock()
 		// The running snapshot is the desired config, so a seeded mismatch is
-		// refuted even by a failed stop; an unrelated TUIC cause survives.
+		// refuted even by a failed stop.
 		xrayState.setMismatchCause("config refused: address already in use")
-		const tuicCause = "Xray started, but a TUIC relay is not ready"
-		xrayState.setTuicCause(tuicCause)
-		t.Cleanup(func() { xrayState.setTuicCause("") })
 		err := svc.restartXrayFromLocked(false, XrayOriginClientDepletion, "", true, 0, previous.GetConfig())
 		if !errors.Is(err, stopErr) {
 			t.Fatalf("restartXrayFromLocked = %v, want the stop failure", err)
@@ -78,18 +80,18 @@ func TestFullRestartStopFailureHoldsBackConfig(t *testing.T) {
 		if XrayProcess() != previous || !previous.IsRunning() {
 			t.Fatal("the failed restart must leave the previous core serving")
 		}
-		if got := (&XrayService{}).GetHeldBackConfig(); got != tuicCause {
-			t.Fatalf("held-back reason = %q after a failed unchanged-config restart, want only the TUIC cause %q", got, tuicCause)
+		if got := (&XrayService{}).GetHeldBackConfig(); got != unconfirmedStopText {
+			t.Fatalf("held-back reason = %q after a failed unchanged-config restart, want only the unconfirmed stop %q", got, unconfirmedStopText)
 		}
 	})
 
-	t.Run("failed manual stop keeps the config status clean", func(t *testing.T) {
+	t.Run("failed manual stop reports the unconfirmed stop", func(t *testing.T) {
 		xrayState.setMismatchCause("")
 		if err := svc.StopXray(); !errors.Is(err, stopErr) {
 			t.Fatalf("StopXray = %v, want the stop failure", err)
 		}
-		if got := (&XrayService{}).GetHeldBackConfig(); got != "" {
-			t.Fatalf("held-back reason = %q after a plain stop request: the core serves the current config", got)
+		if got := (&XrayService{}).GetHeldBackConfig(); got != unconfirmedStopText {
+			t.Fatalf("held-back reason = %q after a plain stop request, want the unconfirmed stop %q", got, unconfirmedStopText)
 		}
 	})
 }
@@ -145,7 +147,7 @@ func TestFailedRestartStatusReportsHeldBackCause(t *testing.T) {
 		t.Fatal("the failed restart must leave the previous core serving as an unreaped stop")
 	}
 
-	const want = "config apply failed: stop timed out"
+	const want = "config apply failed: stop timed out; " + unconfirmedStopText
 	status = statusSvc.GetStatus(nil)
 	if status.Xray.State != Running {
 		t.Fatalf("status after the failed restart = %q, want %q: the old core still serves", status.Xray.State, Running)
@@ -179,8 +181,8 @@ func TestFailedRestartStatusReportsHeldBackCause(t *testing.T) {
 		t.Fatalf("persisted node xray_error = %q, want %q", row.XrayError, want)
 	}
 
-	// A failed plain stop has no held-back cause, but the published core is
-	// still running: its physical state decides Running, not the diagnostic.
+	// A failed plain stop still leaves the published core running, so it must
+	// report Running with the unconfirmed stop, never a healthy empty report.
 	xrayState.setMismatchCause("")
 	if err := svc.StopXray(); !errors.Is(err, stopErr) {
 		t.Fatalf("StopXray = %v, want the stop failure", err)
@@ -189,22 +191,28 @@ func TestFailedRestartStatusReportsHeldBackCause(t *testing.T) {
 		t.Fatal("manual stop failure did not mark the still-running core unconfirmed")
 	}
 	status = statusSvc.GetStatus(nil)
-	if status.Xray.State != Running || status.Xray.ErrorMsg != "" {
-		t.Fatalf("manual stop failure status = %q/%q, want running with no report", status.Xray.State, status.Xray.ErrorMsg)
+	if status.Xray.State != Running || status.Xray.ErrorMsg != unconfirmedStopText {
+		t.Fatalf("manual stop failure status = %q/%q, want running with %q", status.Xray.State, status.Xray.ErrorMsg, unconfirmedStopText)
+	}
+	if strings.Contains(status.Xray.ErrorMsg, "config apply failed") {
+		t.Fatalf("manual stop failure claimed a config apply failure: %q", status.Xray.ErrorMsg)
 	}
 
 	// A runtime cause rides along with Running instead of replacing it.
 	const tuicOnly = "Xray started, but a TUIC relay is not ready"
 	xrayState.setTuicCause(tuicOnly)
 	status = statusSvc.GetStatus(nil)
-	if status.Xray.State != Running || status.Xray.ErrorMsg != tuicOnly {
-		t.Fatalf("stop-unconfirmed TUIC status = %q/%q, want running with %q", status.Xray.State, status.Xray.ErrorMsg, tuicOnly)
+	if want := unconfirmedStopText + "; " + tuicOnly; status.Xray.State != Running || status.Xray.ErrorMsg != want {
+		t.Fatalf("stop-unconfirmed TUIC status = %q/%q, want running with %q", status.Xray.State, status.Xray.ErrorMsg, want)
 	}
 	xrayState.setTuicCause("")
 
 	// A truly stopped core keeps the stop branch and its result.
 	if exited, err := (&XrayService{}).stopAndCheckCoreExit(previous); !exited || err != nil {
 		t.Fatalf("stop core: exited=%t err=%v", exited, err)
+	}
+	if reason := xrayState.heldBackReason(); reason != "" {
+		t.Fatalf("held-back reason = %q after the core exited, want empty", reason)
 	}
 	xrayState.storeResult(previous, "core exited during the status test")
 	status = statusSvc.GetStatus(nil)

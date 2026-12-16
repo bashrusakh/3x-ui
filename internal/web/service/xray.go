@@ -156,6 +156,10 @@ func (s *xrayLifecycle) stopUnconfirmedProcess() *xray.Process {
 	return s.stopUnconfirmed
 }
 
+// xrayUnreapedStopReason names an unconfirmed stop without claiming a config
+// apply failure; a specific reap site may later replace it with a narrower cause.
+const xrayUnreapedStopReason = "Xray process has not exited after the stop request"
+
 func (s *xrayLifecycle) markStopUnconfirmed(process *xray.Process) {
 	if process == nil || !process.IsRunning() {
 		return
@@ -163,6 +167,7 @@ func (s *xrayLifecycle) markStopUnconfirmed(process *xray.Process) {
 	s.mu.Lock()
 	if process.IsRunning() {
 		s.stopUnconfirmed = process
+		s.causes.unreaped = xrayUnreapedStopReason
 	}
 	s.mu.Unlock()
 }
@@ -174,6 +179,11 @@ func (s *xrayLifecycle) clearStopUnconfirmed(process *xray.Process) {
 	s.mu.Lock()
 	if s.stopUnconfirmed == process && !process.IsRunning() {
 		s.stopUnconfirmed = nil
+		// Only the generic cause is cleared here; a reap site's narrower cause
+		// keeps its own lifecycle.
+		if s.causes.unreaped == xrayUnreapedStopReason {
+			s.causes.unreaped = ""
+		}
 	}
 	s.mu.Unlock()
 }
